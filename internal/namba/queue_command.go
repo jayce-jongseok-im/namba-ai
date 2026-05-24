@@ -62,6 +62,7 @@ type queueInvocation struct {
 	Options    queueOptions
 	Verbose    bool
 	Help       bool
+	Interval   string
 }
 
 type queueState struct {
@@ -144,6 +145,7 @@ func queueUsageText() string {
 		"Usage:",
 		"  namba queue start <SPEC-RANGE|SPEC-LIST> [--runner=auto|cli|desktop] [--auto-land] [--skip-codex-review] [--remote origin]",
 		"  namba queue status [--verbose]",
+		"  namba queue watch [--interval=5s] [--verbose]",
 		"  namba queue resume",
 		"  namba queue doctor",
 		"  namba queue recover",
@@ -154,6 +156,7 @@ func queueUsageText() string {
 		"  Process existing SPEC packages one at a time through review, implementation, PR, checks, land, and local main refresh.",
 		"  Queue state is stored under .namba/logs/queue/ and resume recomputes Git/GitHub truth before continuing.",
 		"  Ambiguous validation, checks, mergeability, branch, or GitHub state blocks instead of being skipped.",
+		"  pause, stop, resume, and watch work from any terminal session sharing the same filesystem.",
 	}
 	return strings.Join(lines, "\n") + "\n"
 }
@@ -177,6 +180,8 @@ func (a *App) runQueue(ctx context.Context, args []string) error {
 		return a.startQueue(ctx, root, inv)
 	case "status":
 		return a.printQueueStatus(root, inv.Verbose)
+	case "watch":
+		return a.watchQueue(ctx, root, inv)
 	case "resume":
 		return a.resumeQueue(ctx, root)
 	case "doctor":
@@ -250,6 +255,26 @@ func parseQueueInvocation(args []string) (queueInvocation, error) {
 					return queueInvocation{}, fmt.Errorf("unknown flag %q", args[i])
 				}
 				return queueInvocation{}, errors.New("queue status does not accept SPEC targets")
+			}
+		}
+	case "watch":
+		for i := 1; i < len(args); i++ {
+			switch {
+			case args[i] == "--verbose":
+				inv.Verbose = true
+			case args[i] == "--interval":
+				value, err := consumeFlagValue(args, &i, args[i])
+				if err != nil {
+					return queueInvocation{}, err
+				}
+				inv.Interval = strings.TrimSpace(value)
+			case strings.HasPrefix(args[i], "--interval="):
+				inv.Interval = strings.TrimPrefix(args[i], "--interval=")
+			default:
+				if strings.HasPrefix(args[i], "--") {
+					return queueInvocation{}, fmt.Errorf("unknown flag %q", args[i])
+				}
+				return queueInvocation{}, errors.New("queue watch does not accept SPEC targets")
 			}
 		}
 	case "resume", "doctor", "recover", "pause", "stop":
@@ -1525,6 +1550,71 @@ func readQueueRunnerHeartbeat(root, specID string) (queueRunnerHeartbeat, error)
 		return queueRunnerHeartbeat{}, err
 	}
 	return heartbeat, nil
+}
+
+func (a *App) watchQueue(ctx context.Context, root string, inv queueInvocation) error {
+	interval := 5 * time.Second
+	if inv.Interval != "" {
+		parsed, err := time.ParseDuration(inv.Interval)
+		if err != nil {
+			return fmt.Errorf("invalid --interval %q: %w", inv.Interval, err)
+		}
+		if parsed <= 0 {
+			return fmt.Errorf("invalid --interval %q: must be positive", inv.Interval)
+		}
+		interval = parsed
+	}
+
+	state, err := readQueueState(root)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			fmt.Fprintln(a.stdout, "Queue: none")
+			return nil
+		}
+		return err
+	}
+
+	fmt.Fprint(a.stdout, formatQueueReport(state, inv.Verbose))
+	if isQueueTerminalState(state) {
+		return nil
+	}
+
+	lastUpdatedAt := state.UpdatedAt
+	for {
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-time.After(interval):
+		}
+
+		next, err := readQueueState(root)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				fmt.Fprintln(a.stdout, "Queue: none")
+				return nil
+			}
+			return err
+		}
+
+		if next.UpdatedAt != lastUpdatedAt {
+			fmt.Fprint(a.stdout, formatQueueReport(next, inv.Verbose))
+			lastUpdatedAt = next.UpdatedAt
+			state = next
+		}
+
+		if isQueueTerminalState(state) {
+			return nil
+		}
+	}
+}
+
+func isQueueTerminalState(state queueState) bool {
+	switch state.Status {
+	case queueStateDone, queueStateStopped, queueStateBlocked:
+		return true
+	default:
+		return false
+	}
 }
 
 func (a *App) writeQueueState(root string, state queueState) error {

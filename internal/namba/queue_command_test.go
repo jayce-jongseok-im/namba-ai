@@ -1159,6 +1159,220 @@ func TestQueuePauseAndStopPersistDistinctStates(t *testing.T) {
 	}
 }
 
+func TestParseQueueWatchDefaultInterval(t *testing.T) {
+	t.Parallel()
+
+	inv, err := parseQueueInvocation([]string{"watch"})
+	if err != nil {
+		t.Fatalf("parseQueueInvocation watch: %v", err)
+	}
+	if inv.Subcommand != "watch" || inv.Interval != "" || inv.Verbose {
+		t.Fatalf("unexpected watch invocation defaults: %+v", inv)
+	}
+}
+
+func TestParseQueueWatchCustomIntervalAndVerbose(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		args     []string
+		interval string
+	}{
+		{[]string{"watch", "--interval=2s"}, "2s"},
+		{[]string{"watch", "--interval", "10s"}, "10s"},
+	}
+	for _, tc := range cases {
+		inv, err := parseQueueInvocation(tc.args)
+		if err != nil {
+			t.Fatalf("parseQueueInvocation %v: %v", tc.args, err)
+		}
+		if inv.Interval != tc.interval {
+			t.Fatalf("expected interval %q, got %q", tc.interval, inv.Interval)
+		}
+	}
+
+	inv, err := parseQueueInvocation([]string{"watch", "--verbose"})
+	if err != nil {
+		t.Fatalf("parseQueueInvocation watch --verbose: %v", err)
+	}
+	if !inv.Verbose {
+		t.Fatalf("expected verbose=true")
+	}
+}
+
+func TestParseQueueWatchRejectsTargetsAndUnknownFlags(t *testing.T) {
+	t.Parallel()
+
+	if _, err := parseQueueInvocation([]string{"watch", "SPEC-001"}); err == nil || !strings.Contains(err.Error(), "does not accept SPEC targets") {
+		t.Fatalf("expected SPEC target rejection, got %v", err)
+	}
+	if _, err := parseQueueInvocation([]string{"watch", "--unknown"}); err == nil || !strings.Contains(err.Error(), "unknown flag") {
+		t.Fatalf("expected unknown flag error, got %v", err)
+	}
+	if _, err := parseQueueInvocation([]string{"watch", "--interval=bad"}); err != nil {
+		t.Fatalf("interval parsing should be deferred to watchQueue, got %v", err)
+	}
+}
+
+func TestWatchQueuePrintsNoneWhenNoQueue(t *testing.T) {
+	t.Parallel()
+
+	_, stdout, app, restore := prepareQueueProject(t)
+	defer restore()
+
+	if err := app.Run(context.Background(), []string{"queue", "watch"}); err != nil {
+		t.Fatalf("watch with no queue: %v", err)
+	}
+	if got := stdout.String(); !strings.Contains(got, "Queue: none") {
+		t.Fatalf("expected 'Queue: none', got %q", got)
+	}
+}
+
+func TestWatchQueueExitsImmediatelyOnTerminalState(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name   string
+		status string
+	}{
+		{"done", queueStateDone},
+		{"stopped", queueStateStopped},
+		{"blocked", queueStateBlocked},
+	}
+	for _, tc := range cases {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			tmp, stdout, app, restore := prepareQueueProject(t)
+			defer restore()
+
+			state := queueState{
+				ID:            "queue-test",
+				Status:        tc.status,
+				OperatorState: queueOperatorDone,
+				Detail:        tc.status,
+				Targets:       []string{"SPEC-001"},
+				Specs:         map[string]queueSpec{},
+				UpdatedAt:     "2026-05-24T00:00:00Z",
+			}
+			if err := app.writeQueueState(tmp, state); err != nil {
+				t.Fatalf("write state: %v", err)
+			}
+			stdout.Reset()
+
+			if err := app.Run(context.Background(), []string{"queue", "watch", "--interval=1ms"}); err != nil {
+				t.Fatalf("watch terminal state: %v", err)
+			}
+			if got := stdout.String(); !strings.Contains(got, "State:") {
+				t.Fatalf("expected state report, got %q", got)
+			}
+		})
+	}
+}
+
+func TestWatchQueueRejectsInvalidInterval(t *testing.T) {
+	t.Parallel()
+
+	tmp, _, app, restore := prepareQueueProject(t)
+	defer restore()
+
+	state := queueState{
+		ID:      "queue-test",
+		Status:  queueStateActive,
+		Targets: []string{},
+		Specs:   map[string]queueSpec{},
+	}
+	if err := app.writeQueueState(tmp, state); err != nil {
+		t.Fatalf("write state: %v", err)
+	}
+
+	if err := app.Run(context.Background(), []string{"queue", "watch", "--interval=bad"}); err == nil || !strings.Contains(err.Error(), "invalid --interval") {
+		t.Fatalf("expected invalid interval error, got %v", err)
+	}
+	if err := app.Run(context.Background(), []string{"queue", "watch", "--interval=0s"}); err == nil || !strings.Contains(err.Error(), "must be positive") {
+		t.Fatalf("expected positive interval error, got %v", err)
+	}
+}
+
+func TestWatchQueuePrintsUpdatesOnStateChange(t *testing.T) {
+	t.Parallel()
+
+	tmp, stdout, app, restore := prepareQueueProject(t)
+	defer restore()
+
+	initialState := queueState{
+		ID:            "queue-test",
+		Status:        queueStateActive,
+		OperatorState: queueOperatorRunning,
+		Detail:        queuePhaseRunning,
+		Targets:       []string{"SPEC-001"},
+		ActiveSpecID:  "SPEC-001",
+		Specs:         map[string]queueSpec{"SPEC-001": {SpecID: "SPEC-001", Status: queueStateActive, Phase: queuePhaseRunning}},
+		UpdatedAt:     "2026-05-24T00:00:00Z",
+	}
+	if err := app.writeQueueState(tmp, initialState); err != nil {
+		t.Fatalf("write initial state: %v", err)
+	}
+
+	doneState := queueState{
+		ID:             "queue-test",
+		Status:         queueStateDone,
+		OperatorState:  queueOperatorDone,
+		Detail:         queuePhaseLanded,
+		Targets:        []string{"SPEC-001"},
+		CompletedSpecs: []string{"SPEC-001"},
+		Specs:          map[string]queueSpec{"SPEC-001": {SpecID: "SPEC-001", Status: queueStateDone, Phase: queuePhaseLanded}},
+		UpdatedAt:      "2026-05-24T00:01:00Z",
+	}
+
+	stdout.Reset()
+	ctx, cancel := context.WithCancel(context.Background())
+
+	done := make(chan error, 1)
+	go func() {
+		done <- app.watchQueue(ctx, tmp, queueInvocation{Interval: "1ms"})
+	}()
+
+	if err := app.writeQueueState(tmp, doneState); err != nil {
+		cancel()
+		t.Fatalf("write done state: %v", err)
+	}
+
+	select {
+	case err := <-done:
+		cancel()
+		if err != nil {
+			t.Fatalf("watchQueue returned error: %v", err)
+		}
+	case <-context.Background().Done():
+		cancel()
+		t.Fatal("watchQueue did not exit after terminal state")
+	}
+
+	got := stdout.String()
+	if strings.Count(got, "State:") < 1 {
+		t.Fatalf("expected at least one state report, got %q", got)
+	}
+	if !strings.Contains(got, "done") {
+		t.Fatalf("expected done state in output, got %q", got)
+	}
+}
+
+func TestWatchQueueUsageTextContainsWatchCommand(t *testing.T) {
+	t.Parallel()
+
+	got := queueUsageText()
+	if !strings.Contains(got, "namba queue watch") {
+		t.Fatalf("expected queue usage to mention watch, got %q", got)
+	}
+	if !strings.Contains(got, "--interval") {
+		t.Fatalf("expected queue usage to mention --interval, got %q", got)
+	}
+	if !strings.Contains(got, "any terminal session") {
+		t.Fatalf("expected queue usage to mention remote session support, got %q", got)
+	}
+}
+
 func prepareQueueProject(t *testing.T) (string, *bytes.Buffer, *App, func()) {
 	t.Helper()
 	tmp := canonicalTempDir(t)
